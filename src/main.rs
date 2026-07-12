@@ -18,7 +18,7 @@ use craftping::tokio::ping;
 use futures::stream::{self, StreamExt};
 use ipnet::Ipv4Net;
 use iprange::IpRange;
-use log::LevelFilter;
+use log::{LevelFilter, debug, info, trace, warn};
 use tokio::{net::TcpStream, time::timeout};
 
 use crate::resolve::resolve_address;
@@ -58,9 +58,15 @@ async fn main() -> anyhow::Result<()> {
   });
   builder.init();
 
-  let str_address = Arc::new(args.address.unwrap());
-  let address = resolve_address(&str_address.as_str().try_into()?).await?;
+  debug!("parsed arguments: {args:?}");
 
+  let str_address = Arc::new(args.address.unwrap());
+
+  debug!("resolving reference server `{str_address}`");
+  let address = resolve_address(&str_address.as_str().try_into()?).await?;
+  info!("reference server `{str_address}` resolved to {address}");
+
+  debug!("connecting to reference server {address}");
   let mut stream = timeout(Duration::from_millis( args.timeout), TcpStream::connect(&address))
     .await
     .context("Connection timed out before establishing")? // Unwraps the timeout Result
@@ -71,10 +77,11 @@ async fn main() -> anyhow::Result<()> {
       .await?
       .description,
   );
-  println!("Target MOTD: {target_motd:#?}");
+  info!("target MOTD: {target_motd:?}");
 
   let mut ranges = args.ranges;
   if let Some(path) = &args.ranges_file {
+    debug!("reading ranges from {}", path.display());
     let more = if path.as_os_str() == "-" {
       parse_cidr_lines(std::io::stdin().lock(), "<stdin>")?
     } else {
@@ -82,6 +89,7 @@ async fn main() -> anyhow::Result<()> {
         .with_context(|| format!("opening {}", path.display()))?;
       parse_cidr_lines(BufReader::new(f), &path.display().to_string())?
     };
+    debug!("parsed {} range(s) from {}", more.len(), path.display());
     ranges.extend(more);
   }
   anyhow::ensure!(
@@ -93,8 +101,8 @@ async fn main() -> anyhow::Result<()> {
   set.simplify();
   let prefixes: Vec<Ipv4Net> = set.iter().collect();
   let total_hosts: u64 = prefixes.iter().map(host_count).sum();
-  eprintln!(
-    "Scanning {} prefix(es), {total_hosts} host(s)…",
+  info!(
+    "scanning {} prefix(es), {total_hosts} host(s)",
     prefixes.len()
   );
 
@@ -104,20 +112,40 @@ async fn main() -> anyhow::Result<()> {
       let str_address = Arc::clone(&str_address);
       let target_motd = Arc::clone(&target_motd);
       async move {
-        let mut stream = timeout(
+        trace!("probing {ip}:{port}");
+
+        let mut stream = match timeout(
           Duration::from_millis(args.timeout),
           TcpStream::connect((ip, port)),
         )
         .await
-        .context("Connection timed out before establishing")
-        .ok()?
-        .ok()?;
+        {
+          Err(_) => {
+            trace!("{ip}: connection timed out");
+            return None;
+          }
+          Ok(Err(error)) => {
+            trace!("{ip}: connection failed: {error}");
+            return None;
+          }
+          Ok(Ok(stream)) => stream,
+        };
 
-        let motd = ping(&mut stream, &str_address, port)
-          .await
-          .ok()?
-          .description;
-        (motd == *target_motd).then_some(ip)
+        let motd = match ping(&mut stream, &str_address, port).await {
+          Err(error) => {
+            trace!("{ip}: ping failed: {error:?}");
+            return None;
+          }
+          Ok(response) => response.description,
+        };
+
+        if motd == *target_motd {
+          debug!("{ip}: MOTD matched");
+          Some(ip)
+        } else {
+          trace!("{ip}: MOTD did not match");
+          None
+        }
       }
     })
     .buffer_unordered(args.concurrency)
@@ -131,9 +159,9 @@ async fn main() -> anyhow::Result<()> {
   }
 
   if found == 0 {
-    eprintln!("No server matched the target MOTD.");
+    warn!("no server matched the target MOTD");
   } else {
-    eprintln!("Done — {found} match(es).");
+    info!("done — {found} match(es)");
   }
 
   Ok(())
